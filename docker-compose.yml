@@ -10,17 +10,44 @@ services:
       timeout: 3s
       retries: 10
 
+  # Base de datos de respaldo (fuente de verdad para cache miss)
+  postgres:
+    image: postgres:16-alpine
+    container_name: postgres-template
+    environment:
+      POSTGRES_USER: pancheria
+      POSTGRES_PASSWORD: pancheria
+      POSTGRES_DB: pancheria
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data # persiste los datos aunque se borre el contenedor
+      # Postgres corre estos scripts solos la PRIMERA vez que el volumen esta vacio:
+      # crea el schema y carga el catalogo de productos desde el CSV
+      - ./backend/db/init.sql:/docker-entrypoint-initdb.d/init.sql
+      - ./backend/db/products.csv:/docker-entrypoint-initdb.d/products.csv
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pancheria"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   backend:
     build:
       context: ./backend
     container_name: backend-template
     environment:
       PORT: 3000
-      REDIS_URL: redis://redis:6379
+      REDIS_URL: redis://redis:6379 # "redis" es el nombre del servicio de arriba, Docker lo resuelve como hostname
+      DATABASE_URL: postgres://pancheria:pancheria@postgres:5432/pancheria
     ports:
       - "3000:3000"
     depends_on:
+      # No arranca el backend hasta que redis y postgres respondan sanos
+      # (evita que intente conectarse antes de que esten listos)
       redis:
+        condition: service_healthy
+      postgres:
         condition: service_healthy
 
   frontend:
@@ -31,3 +58,6 @@ services:
       - "5173:5173"
     depends_on:
       - backend
+
+volumes:
+  pg_data: # volumen nombrado, para que los datos de Postgres sobrevivan a un "docker compose down" (sin -v)
