@@ -26,6 +26,7 @@ services:
       # crea el schema y carga el catalogo de productos desde el CSV
       - ./backend/db/init.sql:/docker-entrypoint-initdb.d/init.sql
       - ./backend/db/products.csv:/docker-entrypoint-initdb.d/products.csv
+      - ./backend/db/promotions.csv:/docker-entrypoint-initdb.d/promotions.csv
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U pancheria"]
       interval: 5s

@@ -85,6 +85,59 @@ section {
   width: 60px;
 }
 
+.promotion-banner {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+  padding: 10px;
+  background: #fff3cd;
+  border-left: 4px solid #e0a800;
+  color: #664d03;
+}
+
+.promo-price {
+  color: #087f5b;
+  font-weight: bold;
+}
+
+.small-button {
+  padding: 5px 8px;
+  font-size: 0.8rem;
+}
+
+.top-products-list {
+  margin: 0 0 8px;
+  padding-left: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.top-products-list li {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tier {
+  min-width: 24px;
+  text-align: center;
+  border-radius: 4px;
+  color: white;
+}
+
+.tier-S { background: #c98b00; }
+.tier-A { background: #087f5b; }
+.tier-B { background: #4263eb; }
+.tier-C { background: #868e96; }
+
+.helper-text {
+  color: #6b7280;
+  font-size: 0.85rem;
+  margin-bottom: 16px;
+}
+
 button {
   padding: 8px 12px;
   border: 1px solid #1f2937;
