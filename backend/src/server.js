@@ -391,15 +391,25 @@ app.post("/orders/kitchen/next", async (_request, response) => {
 // refleja el estado actual en cada llamada, en pantalla se ve "en vivo".
 app.get("/redis/debug", async (_request, response) => {
   try {
-    const [hits, misses, lastMissRaw, cocinaIds, pendientesKeys, allKeys] =
-      await Promise.all([
-        redisClient.get("cache:hits"),
-        redisClient.get("cache:misses"),
-        redisClient.get("cache:last_miss"),
-        redisClient.lRange("queue:cocina", 0, -1),
-        redisClient.keys("queue:pendientes:*"),
-        redisClient.keys("*"),
-      ]);
+    const [
+      hits,
+      misses,
+      lastMissRaw,
+      cocinaIds,
+      pendientesKeys,
+      allKeys,
+      activePromotion,
+      topProducts,
+    ] = await Promise.all([
+      redisClient.get("cache:hits"),
+      redisClient.get("cache:misses"),
+      redisClient.get("cache:last_miss"),
+      redisClient.lRange("queue:cocina", 0, -1),
+      redisClient.keys("queue:pendientes:*"),
+      redisClient.keys("*"),
+      getActivePromotion(),
+      getTopProducts(),
+    ]);
 
     // Solo lectura: mostrar esta pestaña de debug no debe reponer el cache
     // ni sumar hits/misses, es lo mismo que mirar la cola de cocina
@@ -432,6 +442,8 @@ app.get("/redis/debug", async (_request, response) => {
       queueCocina: cocina,
       queuePendientes: pendientes,
       keys,
+      activePromotion,
+      topProducts,
     });
   } catch (error) {
     response.status(500).json({ message: error.message });

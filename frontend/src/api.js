@@ -30,7 +30,6 @@ export const api = {
   getKitchen: () => request("/orders/kitchen"),
   nextKitchen: () => request("/orders/kitchen/next", { method: "POST" }),
   getRedisDebug: () => request("/redis/debug"),
-
   getActivePromotion: () => request("/promotions/active"),
   createPromotion: (promotion) =>
     request("/promotions", { method: "POST", body: JSON.stringify(promotion) }),
