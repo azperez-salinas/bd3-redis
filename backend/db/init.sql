@@ -45,3 +45,18 @@ INSERT INTO users (name, email) VALUES
 COPY products(name, price, stock)
 FROM '/docker-entrypoint-initdb.d/products.csv'
 WITH (FORMAT csv, HEADER true);
+
+-- Configuracion persistente de la promocion que se publica temporalmente en Redis.
+CREATE TABLE promotions (
+  id SERIAL PRIMARY KEY,
+  product_id INT NOT NULL REFERENCES products(id),
+  discount_percent NUMERIC NOT NULL CHECK (discount_percent > 0 AND discount_percent < 100),
+  duration_seconds INT NOT NULL DEFAULT 30 CHECK (duration_seconds > 0),
+  enabled BOOLEAN NOT NULL DEFAULT true
+);
+
+-- La promocion se activa en Redis mediante POST /promotions y vive alli durante
+-- duration_seconds. El registro en Postgres conserva la configuracion.
+COPY promotions(product_id, discount_percent, duration_seconds, enabled)
+FROM '/docker-entrypoint-initdb.d/promotions.csv'
+WITH (FORMAT csv, HEADER true);

@@ -48,6 +48,9 @@ app.get("/health", async (_request, response) => {
 // TTL bajo a proposito: en un sistema real conviene minutos, pero aca lo
 // dejamos corto para que se vean cache misses seguido mientras se prueba la app
 const PRODUCTS_CACHE_TTL_SECONDS = 20;
+const PROMOTION_TTL_SECONDS = 30;
+const PROMOTION_KEY = "promotion:active";
+const TOP_PRODUCTS_KEY = "products:top";
 
 // Normaliza un producto (venga de Postgres o de un HASH de Redis, donde todo
 // se guarda como string) al mismo shape con los numeros como numeros
@@ -225,7 +228,9 @@ async function pruneExpired(listKey, orderIds) {
     } else {
       // vencio el TTL: se saca de la cola y se marca como abandonada en Postgres
       await redisClient.lRem(listKey, 0, orderId);
-      await pool.query("UPDATE orders SET status = 'expired' WHERE id = $1", [orderId]);
+      await pool.query("UPDATE orders SET status = 'expired' WHERE id = $1", [
+        orderId,
+      ]);
     }
   }
 
@@ -235,10 +240,16 @@ async function pruneExpired(listKey, orderIds) {
 // Crea una orden: se persiste en postgres  y despues se
 // carga en Redis con su TTL y se encola en queue:pendientes:{userId}
 app.post("/orders", async (request, response) => {
-  const { userId, items, ttlSeconds = DEFAULT_ORDER_TTL_SECONDS } = request.body;
+  const {
+    userId,
+    items,
+    ttlSeconds = DEFAULT_ORDER_TTL_SECONDS,
+  } = request.body;
 
   if (!userId || !Array.isArray(items) || items.length === 0) {
-    return response.status(400).json({ message: "userId e items son requeridos" });
+    return response
+      .status(400)
+      .json({ message: "userId e items son requeridos" });
   }
 
   // Cache-aside por cada producto del pedido: aca es donde el cache de
@@ -322,7 +333,9 @@ app.post("/orders/:id/procesar", async (request, response) => {
     // (ver getOrRefreshCocinaOrder, que la repone en Redis al pedirla de nuevo).
     await redisClient.expire(`order:${orderId}`, KITCHEN_ORDER_TTL_SECONDS);
     await redisClient.rPush("queue:cocina", orderId); // entra a la cola de cocina
-    await pool.query("UPDATE orders SET status = 'processing' WHERE id = $1", [orderId]); // se refleja en Postgres tambien
+    await pool.query("UPDATE orders SET status = 'processing' WHERE id = $1", [
+      orderId,
+    ]); // se refleja en Postgres tambien
 
     response.json(await getOrder(orderId));
   } catch (error) {
@@ -339,7 +352,9 @@ app.get("/orders/kitchen", async (_request, response) => {
 
   try {
     const ids = await redisClient.lRange(listKey, 0, -1);
-    const orders = (await Promise.all(ids.map(getCocinaOrderForDisplay))).filter(Boolean);
+    const orders = (
+      await Promise.all(ids.map(getCocinaOrderForDisplay))
+    ).filter(Boolean);
 
     response.json({ orders });
   } catch (error) {
@@ -352,14 +367,18 @@ app.post("/orders/kitchen/next", async (_request, response) => {
   try {
     const orderId = await redisClient.lPop("queue:cocina");
     if (!orderId) {
-      return response.status(404).json({ message: "No hay ordenes en la cola de cocina" });
+      return response
+        .status(404)
+        .json({ message: "No hay ordenes en la cola de cocina" });
     }
 
     // getOrRefreshCocinaOrder ya cuenta el hit/miss internamente (justo aca,
     // al procesar de verdad) y repone el cache desde Postgres si hacia falta
     const order = await getOrRefreshCocinaOrder(orderId);
     await redisClient.del(`order:${orderId}`);
-    await pool.query("UPDATE orders SET status = 'done' WHERE id = $1", [orderId]);
+    await pool.query("UPDATE orders SET status = 'done' WHERE id = $1", [
+      orderId,
+    ]);
 
     response.json(order);
   } catch (error) {
@@ -372,18 +391,21 @@ app.post("/orders/kitchen/next", async (_request, response) => {
 // refleja el estado actual en cada llamada, en pantalla se ve "en vivo".
 app.get("/redis/debug", async (_request, response) => {
   try {
-    const [hits, misses, lastMissRaw, cocinaIds, pendientesKeys, allKeys] = await Promise.all([
-      redisClient.get("cache:hits"),
-      redisClient.get("cache:misses"),
-      redisClient.get("cache:last_miss"),
-      redisClient.lRange("queue:cocina", 0, -1),
-      redisClient.keys("queue:pendientes:*"),
-      redisClient.keys("*"),
-    ]);
+    const [hits, misses, lastMissRaw, cocinaIds, pendientesKeys, allKeys] =
+      await Promise.all([
+        redisClient.get("cache:hits"),
+        redisClient.get("cache:misses"),
+        redisClient.get("cache:last_miss"),
+        redisClient.lRange("queue:cocina", 0, -1),
+        redisClient.keys("queue:pendientes:*"),
+        redisClient.keys("*"),
+      ]);
 
     // Solo lectura: mostrar esta pestaña de debug no debe reponer el cache
     // ni sumar hits/misses, es lo mismo que mirar la cola de cocina
-    const cocina = (await Promise.all(cocinaIds.map(getCocinaOrderForDisplay))).filter(Boolean);
+    const cocina = (
+      await Promise.all(cocinaIds.map(getCocinaOrderForDisplay))
+    ).filter(Boolean);
 
     // queue:pendientes:{userId} -> una entrada por usuario con sus orderIds
     const pendientes = await Promise.all(
@@ -415,6 +437,209 @@ app.get("/redis/debug", async (_request, response) => {
     response.status(500).json({ message: error.message });
   }
 });
+
+// devuelve solo la promocion que esta activa en redis, cuando expira, devuelve null
+// la reactivacion debe hacerse explicitamente mediante el boton
+async function getActivePromotion() {
+  const promotion = await redisClient.hGetAll(PROMOTION_KEY);
+  // si no esta activa la promo no devuelve nada
+  if (Object.keys(promotion).length === 0) return null;
+
+  return {
+    productId: Number(promotion.productId),
+    productName: promotion.productName,
+    discountPercent: Number(promotion.discountPercent),
+    ttl: await redisClient.ttl(PROMOTION_KEY),
+  };
+}
+
+// reactiva manualmente la ultima promocion guardada en el miss
+async function reactivateStoredPromotion() {
+  //consulta al miss
+  const { rows } = await pool.query(`
+    SELECT p.id AS product_id, p.name AS product_name,
+           pr.discount_percent, pr.duration_seconds
+    FROM promotions pr
+    JOIN products p ON p.id = pr.product_id
+    WHERE pr.enabled = true
+    ORDER BY pr.id DESC
+    LIMIT 1
+  `);
+  if (rows.length === 0) return null;
+
+  //almancena en el miss la promocion restaurada
+  const storedPromotion = rows[0];
+  await redisClient.hSet(PROMOTION_KEY, {
+    productId: String(storedPromotion.product_id),
+    productName: storedPromotion.product_name,
+    discountPercent: String(storedPromotion.discount_percent),
+  });
+  await redisClient.expire(PROMOTION_KEY, storedPromotion.duration_seconds);
+
+  return getActivePromotion();
+}
+
+// tier visible para el ranking: el mas vendido queda en S, luego A, B y C.
+function tierForRank(rank) {
+  if (rank === 0) return "S";
+  if (rank < 3) return "A";
+  if (rank < 6) return "B";
+  return "C";
+}
+
+// se mantiene el ranking en un SORTED SET, postgres informa las cantidades
+// acumuladas para que el ranking tambien incluya pedidos creados antes del
+// reinicio del backend.
+async function getTopProducts() {
+  // cache miss
+  const { rows } = await pool.query(`
+    SELECT p.id, p.name, p.price,
+           COALESCE(SUM(CASE WHEN o.status <> 'expired' THEN oi.quantity ELSE 0 END), 0)::int AS total_sold
+    FROM products p
+    LEFT JOIN order_items oi ON oi.product_id = p.id
+    LEFT JOIN orders o ON o.id = oi.order_id
+    GROUP BY p.id, p.name, p.price
+    ORDER BY total_sold DESC, p.id
+  `);
+
+  // almacena en una sorted set (TOP_PRODUCTS_KEY) con la cantidad y el producto
+  if (rows.length > 0) {
+    await redisClient.zAdd(
+      TOP_PRODUCTS_KEY,
+      rows.map((product) => ({
+        score: Number(product.total_sold),
+        value: String(product.id),
+      })),
+    );
+  }
+
+  //obtiene los ids de los productos ordenados por ventas y construye
+  // la respuesta que recibe el frontend
+  // 0: empieza desde el primer elemento
+  // -1: obtiene todos los elementos
+  // REV: true: devuelve los elementos de mayor a menor puntuación
+  const rankedIds = await redisClient.zRange(TOP_PRODUCTS_KEY, 0, -1, {
+    REV: true,
+  });
+
+  // obtiene mas info y almacena en un map para rankear
+  const productsById = new Map(
+    rows.map((product) => [String(product.id), product]),
+  );
+
+  return (
+    rankedIds
+      // busca los datos completos de cada ID manteniendo el orden del ranking
+      .map((id) => productsById.get(id))
+      // elimina los elementos que no se encontraron en rows evita devolver
+      // undefined si redis tiene un ID antiguo que ya no existe en bd
+      .filter(Boolean)
+      .map((product, rank) => ({
+        id: product.id,
+        name: product.name,
+        price: Number(product.price),
+        totalSold: Number(product.total_sold),
+        tier: tierForRank(rank),
+      }))
+  );
+}
+
+// crea o reemplaza la promocion activa, la clave desaparece sola en 120s.
+app.post("/promotions", async (request, response) => {
+  //obtiene y convierte los datos
+  const { productId, discountPercent = 20 } = request.body;
+  const numericProductId = Number(productId);
+  const numericDiscount = Number(discountPercent);
+
+  //validaciones de los datos
+  if (
+    !Number.isInteger(numericProductId) ||
+    numericDiscount <= 0 ||
+    numericDiscount >= 100
+  ) {
+    return response.status(400).json({
+      message: "productId y un descuento entre 1 y 99 son requeridos",
+    });
+  }
+
+  try {
+    //verifica que exista el producto
+    const { rows } = await pool.query(
+      "SELECT id, name FROM products WHERE id = $1",
+      [numericProductId],
+    );
+    if (rows.length === 0)
+      return response.status(404).json({ message: "Producto no encontrado" });
+
+    //desactiva promociones anteriores, busca todas las activas y las desactiva
+    //porque el objetivo en esta situacion es controlar que haya una sola
+    //en caso de que deseemos tener mas de una promoción eesto debemos modificarlo
+    await pool.query(
+      "UPDATE promotions SET enabled = false WHERE enabled = true",
+    );
+
+    //! esto podría mejorarse creando una funcion de cachePromotion donde
+    //! se genere las promotions
+    //guarda la nueva promoción en bd
+    await pool.query(
+      `INSERT INTO promotions (product_id, discount_percent, duration_seconds, enabled)
+       VALUES ($1, $2, $3, true)`,
+      [numericProductId, numericDiscount, PROMOTION_TTL_SECONDS],
+    );
+
+    //guarda la promoción en redis
+    await redisClient.hSet(PROMOTION_KEY, {
+      productId: String(rows[0].id),
+      productName: rows[0].name,
+      discountPercent: String(numericDiscount),
+    });
+    await redisClient.expire(PROMOTION_KEY, PROMOTION_TTL_SECONDS);
+
+    //establece el ttl en la promocion
+    response.status(201).json(await getActivePromotion());
+  } catch (error) {
+    //devuelve la promoción activa
+    response.status(500).json({ message: error.message });
+  }
+});
+
+//errores inesperados
+app.get("/promotions/active", async (_request, response) => {
+  try {
+    response.json({ promotion: await getActivePromotion() });
+  } catch (error) {
+    response.status(500).json({ message: error.message });
+  }
+});
+
+//post para reactivar la promocion
+app.post("/promotions/reactivate", async (_request, response) => {
+  try {
+    const promotion = await reactivateStoredPromotion();
+    if (!promotion) {
+      return response
+        .status(404)
+        .json({ message: "No hay una promocion guardada para reactivar" });
+    }
+
+    response.status(201).json(promotion);
+  } catch (error) {
+    response.status(500).json({ message: error.message });
+  }
+});
+
+//post para obtener el top
+app.get("/products/top", async (_request, response) => {
+  try {
+    response.json({ products: await getTopProducts() });
+  } catch (error) {
+    response.status(500).json({ message: error.message });
+  }
+});
+
+// publica la promocion inicial guardada en Postgres al arrancar la aplicacion.
+// despues de que expire, solo vuelve a Redis mediante el boton de reactivacion
+await reactivateStoredPromotion();
 
 // Arranca el servidor HTTP recien despues de que Redis ya esta conectado
 app.listen(port, () => {
